@@ -1,12 +1,25 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Universal binary on macOS. Must be set before project().
-if(APPLE)
+# Universal binary on macOS. These must be set before project(), because once
+# project() has run its compiler checks the target architecture is fixed and a
+# later assignment is silently ignored.
+#
+# They must NOT be guarded by if(APPLE): CMake defines APPLE in
+# Platform/Darwin-Initialize.cmake, which runs as part of project(), so before
+# that line APPLE is empty and the whole block is skipped. Guarded that way the
+# settings never applied at all and the macOS build came out arm64-only, which
+# will not load on an Intel Mac. Key off the host system instead; on any other
+# host these variables are simply unused.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT DEFINED CMAKE_OSX_ARCHITECTURES)
     set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures")
     set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "macOS deployment target")
 endif()
 
 project(MemoryMachine VERSION 0.3.0)
+
+if(APPLE)
+    message(STATUS "macOS architectures: ${CMAKE_OSX_ARCHITECTURES}")
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

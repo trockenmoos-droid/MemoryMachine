@@ -3,6 +3,9 @@ name: build
 # Builds Memory Machine on all three platforms and uploads the plugins as artifacts.
 # Push a tag like v0.2.0 to also attach them to a GitHub release.
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [main]
@@ -55,6 +58,32 @@ jobs:
           cmake -B build-test -DCMAKE_BUILD_TYPE=Release -DCOPY_PLUGIN_AFTER_BUILD=OFF -DMM_BUILD_TESTS=ON -G Ninja
           cmake --build build-test --target MemoryMachineRender --parallel 4
           xvfb-run -a "$(find build-test -name MemoryMachineRender -type f -perm -u+x | head -1)" render-out
+
+      - name: Verify the macOS build is universal
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          fail=0
+          while IFS= read -r b; do
+            archs=$(lipo -archs "$b" 2>/dev/null) || continue
+            echo "$b -> $archs"
+            case "$archs" in *arm64*)  ;; *) echo "::error::$b has no arm64 slice";  fail=1 ;; esac
+            case "$archs" in *x86_64*) ;; *) echo "::error::$b has no x86_64 slice"; fail=1 ;; esac
+            found=1
+          done < <(find build/MemoryMachine_artefacts/Release -type f -perm +111 -path '*/Contents/MacOS/*')
+          if [ -z "${found:-}" ]; then echo "::error::no macOS binaries found to check"; fail=1; fi
+          exit $fail
+
+      - name: Ad-hoc sign the macOS bundles
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          A=build/MemoryMachine_artefacts/Release
+          for b in "$A"/VST3/*.vst3 "$A"/AU/*.component; do
+            [ -e "$b" ] || continue
+            codesign --force --deep --timestamp=none --sign - "$b"
+            codesign --verify --verbose=1 "$b"
+          done
 
       # The artefacts folder holds one subfolder per format.
       - name: Collect
