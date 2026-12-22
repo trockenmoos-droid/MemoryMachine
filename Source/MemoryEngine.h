@@ -108,7 +108,8 @@ public:
         sLpCoef = -1.0; sMix = -1.0; sGain = -1.0; sLogHz = -1.0; sReso = -1.0;
         holdCounter = 0;
         stut = {};
-        stutGain = 0.0f;
+        prev = {};
+        stutGain = 0.0f; prevGain = 0.0f;
         freeCounter = 0; lastGridIndex = INT64_MIN;
         gate = 1.0f; gateClosedFor = 0; gateTick = 0;
         sweepPhase = 0.0; rndPrev = rndNext = 0.0f; env = 0.0;
@@ -274,7 +275,12 @@ public:
 
                 if (stutGain > 0.0f)
                 {
-                    const float s = recallSample (ch, delay);
+                    float s = recallSample (stut, ch, delay);
+                    if (prevGain > 0.0f)
+                    {
+                        const float ps = recallSample (prev, ch, delay);
+                        s = ps + (s - ps) * (1.0f - prevGain);
+                    }
                     y += (s - y) * stutGain;
                 }
 
@@ -343,6 +349,17 @@ private:
             const double room = juce::jmax (0.0, memSamps - stut.span);
             back = stut.span + uni() * p.jumpDepth * room;
         }
+        // A recall can begin at the very boundary where the last one ended, with
+        // the gain envelope still wide open. Jumping the read position straight
+        // to another part of memory is a hard edit and clicks, so the outgoing
+        // recall is kept alive for a few milliseconds and crossfaded out.
+        if (stut.active || stutGain > 0.0f)
+        {
+            prev = stut;
+            prev.active = false;   // runs on past its loop end, no further looping
+            prevGain = 1.0f;
+        }
+
         stut.active    = true;
         stut.start     = now - (int64_t) std::llround (back);
         stut.pos       = 0.0;
@@ -352,37 +369,51 @@ private:
         stut.xfade     = (int) juce::jmin (0.005 * sr, slice * 0.25);
     }
 
-    float recallSample (int ch, double delay) const
+    float recallSample (const Recall& r, int ch, double delay) const
     {
-        const double base = (double) stut.start - delay;
-        const bool plain = ! stut.reverse && stut.speed == 1.0;
-        const double off = stut.reverse ? stut.span - stut.pos * stut.speed : stut.pos * stut.speed;
+        const double base = (double) r.start - delay;
+        const bool plain = ! r.reverse && r.speed == 1.0;
+        const double off = r.reverse ? r.span - r.pos * r.speed : r.pos * r.speed;
         float s = read (ch, base + off);
 
         if (plain)
         {
             // Fade the slice start in against the audio that originally
             // followed the slice end, so loop boundaries are seamless.
-            if (stut.pos < stut.xfade)
+            if (r.pos < r.xfade)
             {
-                const float t = (float) (stut.pos / stut.xfade);
-                const float tail = read (ch, base + stut.len + stut.pos);
+                const float t = (float) (r.pos / r.xfade);
+                const float tail = read (ch, base + r.len + r.pos);
                 s = tail + (s - tail) * t;
             }
         }
         else
         {
             // backwards or re-pitched loops have no natural continuation:
-            // a short window at both ends keeps them click-free
-            const double edge = juce::jmin (stut.pos, stut.len - stut.pos);
-            if (edge < stut.xfade) s *= (float) juce::jmax (0.0, edge / stut.xfade);
+            // a short window at both ends keeps them click-free. Once the last
+            // loop is done the gain envelope performs the fade, so the window
+            // must not pull the signal to zero on top of it.
+            const double toEnd = r.active ? r.len - r.pos : (double) r.xfade;
+            const double edge = juce::jmin (r.pos, toEnd);
+            if (edge < r.xfade) s *= (float) juce::jmax (0.0, edge / r.xfade);
         }
         return s;
     }
 
     void advanceRecall()
     {
-        if (! stut.active) return;
+        // The gain envelope keeps the recall audible for a few milliseconds after
+        // the last loop ends. The read position has to keep moving through that
+        // fade: frozen, it repeats one sample, and a held value decaying to zero
+        // over 6 ms is a low-frequency thump rather than a clean fade. Past the
+        // loop end a plain recall simply reads the audio that followed it.
+        if (prevGain > 0.0f) { prev.pos += 1.0; prevGain = juce::jmax (0.0f, prevGain - fadeStep); }
+
+        if (! stut.active)
+        {
+            if (stutGain > 0.0f) stut.pos += 1.0;
+            return;
+        }
         stut.pos += 1.0;
         if (stut.pos >= stut.len)
         {
@@ -454,8 +485,8 @@ private:
     double sWowAmp = 0, sFlutAmp = 0, sLpCoef = -1, sMix = -1, sGain = -1, sLogHz = -1, sReso = -1;
     int holdCounter = 0;
 
-    Recall stut;
-    float stutGain = 0.0f;
+    Recall stut, prev;          // prev = the outgoing recall, crossfaded out
+    float stutGain = 0.0f, prevGain = 0.0f;
     int64_t freeCounter = 0, lastGridIndex = INT64_MIN;
 
     float gate = 1.0f;

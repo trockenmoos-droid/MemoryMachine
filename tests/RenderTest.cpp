@@ -341,6 +341,45 @@ int main (int argc, char** argv)
         dir.deleteRecursively();
     }
 
+    // 10b. recalls join smoothly, including back to back
+    // A chirp is analytically smooth, so any curvature in the output beyond its
+    // own comes from an edit. Before the outgoing recall was crossfaded out, a
+    // new recall starting at the same boundary jumped the read position while
+    // the gain envelope was still wide open: a full polarity flip in one sample,
+    // about 620x the input's own curvature.
+    {
+        const int len = (int) (kSR * 6.0);
+        AudioBuffer<float> chirp (2, len);
+        double ph = 0.0;
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = (double) i / kSR;
+            ph += MathConstants<double>::twoPi * (180.0 + 40.0 * t) / kSR;
+            const float v = (float) (0.5 * std::sin (ph));
+            chirp.setSample (0, i, v); chirp.setSample (1, i, v);
+        }
+        auto worst = [] (const AudioBuffer<float>& b2, int from)
+        {
+            double m = 0.0;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = from + 1; i < b2.getNumSamples() - 1; ++i)
+                    m = jmax (m, std::abs ((double) b2.getSample (ch, i + 1)
+                                           - 2.0 * b2.getSample (ch, i) + b2.getSample (ch, i - 1)));
+            return m;
+        };
+        const double ref = worst (chirp, 0);
+        double worstRatio = 0.0;
+        for (float frag : { 0.5f, 1.0f })
+        {
+            MemoryMachineProcessor p; cleanSettings (p);
+            setP (p, "fragment", frag); setP (p, "stutterMs", 60); setP (p, "jumpProb", 0.8f);
+            const auto r = render (p, chirp, 256);
+            worstRatio = jmax (worstRatio, worst (r, (int) kSR) / ref);
+        }
+        check (worstRatio < 20.0, "recall boundaries stay smooth (worst curvature "
+                                  + String (worstRatio, 1) + "x the input's, was 620x)");
+    }
+
     // 11. every preset finite, bounded; write demos
     MemoryMachineProcessor probe;
     writeWav (outDir.getChildFile ("00_dry.wav"), loop);
