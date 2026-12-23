@@ -102,3 +102,11 @@ per preset.
 Started September 2025 as a single-file prototype that never compiled. It was
 rebuilt in November 2026 with the same concept and controls. The code is
 written by Claude (Anthropic) from Christoph Campregher's concept and testing.
+
+## Licence
+
+Memory Machine is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License, version 3**, as published by the Free Software Foundation. See [LICENSE](LICENSE) for the full text.
+
+The plugin is built with [JUCE](https://juce.com), used here under the AGPLv3 arm of its dual licence, and with the Steinberg VST3 SDK bundled with JUCE 8.0.4 (version 3.7.12), used under its GPLv3 option. Choosing AGPLv3 for this project is what keeps those two compatible, and it is why the complete source is published here.
+
+It comes with no warranty.
