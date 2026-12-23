@@ -69,6 +69,16 @@ MemoryMachineProcessor::MemoryMachineProcessor()
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMS", createLayout())
 {
+    // Own dice per instance: instances created together still differ, because
+    // the system generator advances with every call.
+    auto& sys = juce::Random::getSystemRandom();
+    engine.setSeed ((juce::uint32) (sys.nextInt() ^ (int) juce::Time::getHighResolutionTicks()
+                                    ^ (int) (juce::pointer_sized_int) this));
+}
+
+double MemoryMachineProcessor::getTailLengthSeconds() const
+{
+    return mm::Engine::tailSeconds (readParams(), lastBpm.load());
 }
 
 APVTS::ParameterLayout MemoryMachineProcessor::createLayout()
@@ -171,7 +181,7 @@ void MemoryMachineProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
-            if (auto bpm = pos->getBpm()) ht.bpm = *bpm;
+            if (auto bpm = pos->getBpm()) { ht.bpm = *bpm; lastBpm.store (*bpm); }
             if (auto ppq = pos->getPpqPosition()) { ht.ppq = *ppq; ht.hasPpq = true; }
             ht.playing = pos->getIsPlaying();
         }
@@ -189,20 +199,31 @@ const juce::String MemoryMachineProcessor::getProgramName (int index)
                                                                     : juce::String();
 }
 
-void MemoryMachineProcessor::resetToDefaults()
+// Sets every parameter exactly once, straight to its final value. Resetting
+// to defaults first and then applying the preset let the audio thread see
+// in-between states (e.g. filter Lowpass -> Off -> Bandpass) while playing.
+void MemoryMachineProcessor::setAll (const std::function<float (const juce::String&, float)>& valueFor)
 {
     for (auto* prm : getParameters())
         if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (prm))
-            r->setValueNotifyingHost (r->getDefaultValue());
+        {
+            const float def = r->convertFrom0to1 (r->getDefaultValue());
+            const float target = r->convertTo0to1 (valueFor (r->paramID, def));
+            if (std::abs (target - r->getValue()) > 1.0e-7f)
+                r->setValueNotifyingHost (target);
+        }
 }
 
 void MemoryMachineProcessor::setCurrentProgram (int index)
 {
     if (! juce::isPositiveAndBelow (index, (int) kPresets.size())) return;
-    resetToDefaults();
-    for (const auto& v : kPresets[(size_t) index].values)
-        if (auto* prm = apvts.getParameter (v.id))
-            prm->setValueNotifyingHost (prm->convertTo0to1 (v.v));
+    const auto& values = kPresets[(size_t) index].values;
+    setAll ([&values] (const juce::String& id, float def)
+    {
+        for (const auto& v : values)
+            if (id == v.id) return v.v;
+        return def;
+    });
     currentProgram = index;
     presetName = kPresets[(size_t) index].name;
     userPreset = false;
@@ -226,8 +247,14 @@ juce::StringArray MemoryMachineProcessor::getUserPresetNames() const
 
 bool MemoryMachineProcessor::saveUserPreset (const juce::String& rawName)
 {
-    const auto name = juce::File::createLegalFileName (rawName.trim());
+    auto name = juce::File::createLegalFileName (rawName.trim());
     if (name.isEmpty()) return false;
+
+    // Windows and macOS file names ignore case: "pad" would silently replace
+    // "Pad.mmpreset". Keep the existing preset's spelling, so list, display
+    // and file name agree on every system.
+    for (const auto& existing : getUserPresetNames())
+        if (existing.equalsIgnoreCase (name)) { name = existing; break; }
     if (! presetFolder.createDirectory()) return false;
 
     juce::ValueTree preset (kPresetTag);
@@ -247,10 +274,11 @@ bool MemoryMachineProcessor::saveUserPreset (const juce::String& rawName)
 void MemoryMachineProcessor::applyValues (const juce::ValueTree& params)
 {
     // Parameters missing from an older preset fall back to their defaults.
-    resetToDefaults();
-    for (const auto& child : params)
-        if (auto* prm = apvts.getParameter (child.getProperty ("id").toString()))
-            prm->setValueNotifyingHost (prm->convertTo0to1 ((float) child.getProperty ("value")));
+    setAll ([&params] (const juce::String& id, float def)
+    {
+        const auto child = params.getChildWithProperty ("id", id);
+        return child.isValid() ? (float) child.getProperty ("value", def) : def;
+    });
 }
 
 bool MemoryMachineProcessor::loadUserPreset (const juce::String& name)
