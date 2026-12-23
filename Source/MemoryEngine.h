@@ -13,6 +13,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -74,6 +75,7 @@ public:
     static constexpr double kMaxSliceSec  = 4.0;
     static constexpr double kMaxSpeed     = 2.0;
     static constexpr double kMaxDriftSec  = 0.25;
+    static constexpr double kMaxTailSec   = 30.0;
 
     void prepare (double sampleRate, int numChannels)
     {
@@ -110,10 +112,69 @@ public:
         stut = {};
         prev = {};
         stutGain = 0.0f; prevGain = 0.0f;
-        freeCounter = 0; lastGridIndex = INT64_MIN;
+        lastGridIndex = INT64_MIN;
         gate = 1.0f; gateClosedFor = 0; gateTick = 0;
         sweepPhase = 0.0; rndPrev = rndNext = 0.0f; env = 0.0;
-        rng.seed (0x7e0c0a5u);
+        freePhase = 0.0;
+        sFb = 0.0;
+        ruDelay = -1; ruPrevDelay = 0; ruFade = 1.0f;
+        filtCur = filterOff; filtPrev = filterOff; filtFade = 1.0f;
+        rng.seed (seed);
+    }
+
+    /** Each instance should get its own seed, or identical tracks drop out and
+        recall in lockstep. The seed is reapplied on every reset (prepare), so a
+        fixed seed gives reproducible renders for tests. */
+    void setSeed (uint32_t newSeed) { seed = newSeed; rng.seed (seed); }
+
+    /** How long the output can keep sounding after the input stops, in seconds,
+        for these settings (drift delay, recall reach, rumination down to -60 dB,
+        filter ringing). Capped at kMaxTailSec. */
+    static double tailSeconds (const Params& p, double bpm)
+    {
+        if (p.mix < 1.0e-3f) return 0.0;
+        const double sliceBeats = kNoteBeats[juce::jlimit (0, kNumNotes - 1, p.note)];
+        const double slice = juce::jlimit (16.0 / 48000.0, kMaxSliceSec,
+                                           p.sync ? sliceBeats * 60.0 / juce::jlimit (20.0, 999.0, bpm)
+                                                  : (double) p.stutterMs * 0.001);
+        // drift: delay = A·(1 + sin) reaches twice the summed amplitudes
+        const double r = std::pow (2.0, (double) p.driftCents / 1200.0) - 1.0;
+        const double wowHz = juce::jlimit (0.01, 5.0, (double) p.driftHz);
+        const double flutHz = juce::jlimit (0.1, 30.0, wowHz * 6.0);
+        const double twoPi = juce::MathConstants<double>::twoPi;
+        double t = 2.0 * juce::jmin (kMaxDriftSec, 0.7 * r / (twoPi * wowHz) + 0.3 * r / (twoPi * flutHz));
+
+        // recalls: a recall can start up to one memory window after the input
+        // ended and still find it, then repeats for up to 4 loops
+        if (p.fragment > 0.001f)
+        {
+            const double mem = juce::jlimit (slice, kMaxMemorySec, (double) p.memorySec);
+            const int loops = juce::jmin (4, 1 + (int) (1.0f + 3.0f * p.fragment));
+            t += mem + loops * slice;
+        }
+        // rumination: each pass is at most fb loud and takes one slice. A
+        // déjà-vu recall can fetch older, louder loop content from up to
+        // jumpDepth·memory back and so set the decay back; that reach is added
+        // to every pass as an upper bound (measured: 4-17 s for the Rumination
+        // preset depending on the dice, this reports the 30 s cap).
+        const float fb = juce::jlimit (0.0f, 0.95f, p.rumination);
+        if (fb > 0.001f)
+        {
+            double perPass = slice;
+            if (p.fragment > 0.001f)
+                perPass += (double) p.jumpProb * (double) p.jumpDepth
+                           * juce::jlimit (slice, kMaxMemorySec, (double) p.memorySec);
+            t += std::log (1.0e-3) / std::log ((double) fb) * perPass;
+        }
+
+        // resonant filter ringing at its lowest swept frequency (-60 dB = 6.9 τ)
+        if (p.filterType != filterOff)
+        {
+            const double k = 2.0 - 1.96 * juce::jlimit (0.0f, 1.0f, p.filterReso);
+            const double fLow = juce::jmax (20.0, (double) p.filterHz * std::pow (2.0, -4.0 * juce::jlimit (0.0f, 1.0f, p.sweepDepth)));
+            t += 6.9 * 2.0 / (k * twoPi * fLow);
+        }
+        return juce::jmin (t, kMaxTailSec);
     }
 
     void process (juce::AudioBuffer<float>& buffer, const Params& p, const HostTime& ht)
@@ -161,7 +222,9 @@ public:
         const double octaves = 4.0 * juce::jlimit (0.0f, 1.0f, p.sweepDepth);
         const double sweepHz = juce::jlimit (0.01, 20.0, (double) p.sweepHz);
         const int    shape   = juce::jlimit (0, 3, p.sweepShape);
-        const float  fb      = juce::jlimit (0.0f, 0.95f, p.rumination);
+        const double fbT     = juce::jlimit (0.0f, 0.95f, p.rumination);
+        const int    ruTarget = (int) std::llround (slice);
+        const float  xfStep  = 1.0f / (float) juce::jmax (1.0, 0.01 * sr); // 10 ms crossfades
 
         if (sLpCoef < 0.0)
         {
@@ -183,19 +246,40 @@ public:
             sGain    += (gainT   - sGain)    * smoothK;
             sLogHz   += (logHzT  - sLogHz)   * smoothK;
             sReso    += (resoT   - sReso)    * smoothK;
+            sFb      += (fbT     - sFb)      * smoothK;
 
             // ---- write the present into memory -----------------------------
             // rumination: what came out one slice ago is written back, so the
             // memory keeps circling, a little more worn on every pass.
-            const int w = (int) (now % bufLen);
+            //
+            // A new slice length moves the read point; jumping it would be an
+            // edit that keeps circling in the loop, so the old and new read
+            // points are crossfaded over 10 ms. Changes that arrive during a
+            // fade are taken up when it ends.
+            if (ruDelay < 0) ruDelay = ruTarget;
+            if (ruFade >= 1.0f && ruTarget != ruDelay) { ruPrevDelay = ruDelay; ruDelay = ruTarget; ruFade = 0.0f; }
+            const float ruW = ruFade >= 1.0f ? 1.0f : 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * ruFade);
+            const int w  = (int) (now % bufLen);
             const int wr = (int) (now % ruLen);
-            const int rd = (int) ((now - (int64_t) std::llround (slice) + ruLen) % ruLen);
+            const int rd  = (int) ((now - ruDelay + ruLen) % ruLen);
+            const int rdP = (int) ((now - ruPrevDelay + ruLen) % ruLen);
+            const float fb = (float) sFb;
             for (int ch = 0; ch < numCh; ++ch)
             {
                 float in = buffer.getSample (ch, n);
-                if (fb > 0.0f) in += std::tanh (fb * ruMem[(size_t) ch][(size_t) rd]);
+                // A single NaN or Inf would live on in memory and filter state and
+                // silence the channel for good: treat it as silence, dry path too.
+                if (! isFinite (in)) { in = 0.0f; buffer.setSample (ch, n, 0.0f); }
+                if (fb > 1.0e-6f)
+                {
+                    const auto& rm = ruMem[(size_t) ch];
+                    float back = rm[(size_t) rd];
+                    if (ruW < 1.0f) back = rm[(size_t) rdP] + (back - rm[(size_t) rdP]) * ruW;
+                    in += std::tanh (fb * back);
+                }
                 mem[(size_t) ch][(size_t) w] = in;
             }
+            if (ruFade < 1.0f) ruFade = juce::jmin (1.0f, ruFade + xfStep);
 
             // ---- drift ----------------------------------------------------
             wowPhase += wowHz / sr;   if (wowPhase >= 1.0) wowPhase -= 1.0;
@@ -215,11 +299,20 @@ public:
             }
             else
             {
-                boundary = (freeCounter <= 0);
-                if (boundary) freeCounter = (int64_t) std::llround (slice);
-                --freeCounter;
+                // carries the fraction, so the average spacing is exactly one
+                // slice (rounding each slice drifted against the recall loops)
+                boundary = (freePhase <= 0.0);
+                if (boundary) freePhase += slice;
+                freePhase -= 1.0;
                 lastGridIndex = INT64_MIN;
             }
+
+            // With a fractional slice length the recall's last loop can end a
+            // sample or two after the boundary. Treat such a recall as finished
+            // here, otherwise it blocks the next one (the outgoing recall is
+            // then crossfaded out in startRecall).
+            if (boundary && stut.active && stut.loopsLeft <= 1 && stut.len - stut.pos <= 2.0)
+                stut.active = false;
 
             if (boundary && ! stut.active && p.fragment > 0.001f
                 && uni() < 0.45f * p.fragment)
@@ -241,8 +334,12 @@ public:
             stutGain += juce::jlimit (-fadeStep, fadeStep, stutT - stutGain);
 
             // ---- filter modulation (shared by both channels) ----------------
+            // The filter always runs, also when off, so its state follows the
+            // signal and switching it in starts from a settled state. LP, BP and
+            // HP are taps of the same state; a type change crossfades the taps.
+            if (filtFade >= 1.0f && fType != filtCur) { filtPrev = filtCur; filtCur = fType; filtFade = 0.0f; }
+            const float filtW = filtFade >= 1.0f ? 1.0f : 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * filtFade);
             double svfG = 0.0, svfK = 2.0;
-            if (fType != filterOff)
             {
                 double inLevel = 0.0;
                 for (int ch = 0; ch < numCh; ++ch) inLevel = juce::jmax (inLevel, (double) std::abs (buffer.getSample (ch, n)));
@@ -293,13 +390,16 @@ public:
                 // resolution loss
                 if (takeHold) held[(size_t) ch] = y;
                 y = held[(size_t) ch];
+                // rumination tap: the worn signal, before the moving filter.
+                // Quantised towards zero (not rounded): rounding keeps a
+                // 1-LSB value alive in the loop forever (0.8 LSB rounds back up
+                // to 1 LSB), a limit cycle that never decays.
+                ruMem[(size_t) ch][(size_t) wr] = (crush ? std::trunc (y * qLevels) / qLevels : y) * gate;
                 if (crush) y = std::round (y * qLevels) / qLevels;
 
-                // rumination tap: the worn signal, before the moving filter
-                ruMem[(size_t) ch][(size_t) wr] = y * gate;
-
-                if (fType != filterOff)
-                    y = softLimit ((float) svf (ch, y, svfG, svfK, fType));
+                const auto taps = svf (ch, y, svfG, svfK);
+                const float yCur = tap (taps, y, filtCur);
+                y = filtW < 1.0f ? tap (taps, y, filtPrev) + (yCur - tap (taps, y, filtPrev)) * filtW : yCur;
 
                 y *= gate;
 
@@ -307,6 +407,7 @@ public:
                 buffer.setSample (ch, n, ((1.0f - m) * x + m * y) * (float) sGain);
             }
 
+            if (filtFade < 1.0f) filtFade = juce::jmin (1.0f, filtFade + xfStep);
             holdCounter = (holdCounter + 1) % holdN;
             advanceRecall();
             ++now;
@@ -422,8 +523,11 @@ private:
         }
     }
 
-    // Topology-preserving state-variable filter (Zavalishin)
-    double svf (int ch, double v0, double g, double k, int type)
+    struct Taps { double lp, bp, hp; };
+
+    // Topology-preserving state-variable filter (Zavalishin). All three
+    // responses come from the same state.
+    Taps svf (int ch, double v0, double g, double k)
     {
         auto& a = ic1[(size_t) ch];
         auto& b = ic2[(size_t) ch];
@@ -435,14 +539,27 @@ private:
         const double v2 = b + a2 * a + a3 * v3;
         a = 2.0 * v1 - a;
         b = 2.0 * v2 - b;
+        // Bandpass: level-compensated so narrow settings don't vanish
+        // (energy of v1·√k stays roughly constant over resonance) + 6 dB.
+        return { v2, 2.0 * v1 * std::sqrt (k), v0 - k * v1 - v2 };
+    }
+
+    static float tap (const Taps& t, float dry, int type)
+    {
         switch (type)
         {
-            case filterLP: return v2;
-            // Bandpass: level-compensated so narrow settings don't vanish
-            // (energy of v1·√k stays roughly constant over resonance) + 6 dB.
-            case filterBP: return 2.0 * v1 * std::sqrt (k);
-            default:       return v0 - k * v1 - v2; // HP
+            case filterLP: return softLimit ((float) t.lp);
+            case filterBP: return softLimit ((float) t.bp);
+            case filterHP: return softLimit ((float) t.hp);
+            default:       return dry;
         }
+    }
+
+    static bool isFinite (float x)
+    {
+        // bit test instead of std::isfinite, which fast-math builds may fold away
+        uint32_t u; std::memcpy (&u, &x, sizeof (u));
+        return (u & 0x7f800000u) != 0x7f800000u;
     }
 
     // Transparent below 0.7, smooth (C1) saturation towards ±1 above —
@@ -463,7 +580,7 @@ private:
         const float frac = (float) (absPos - fl);
         const auto& b = mem[(size_t) ch];
         const float a = b[(size_t) (((i0 % bufLen) + bufLen) % bufLen)];
-        if (frac <= 0.0f) return a;
+        if (frac <= 0.0f) return a; // exact sample: skip the second read
         const float c = b[(size_t) ((((i0 + 1) % bufLen) + bufLen) % bufLen)];
         return a + (c - a) * frac;
     }
@@ -487,7 +604,7 @@ private:
 
     Recall stut, prev;          // prev = the outgoing recall, crossfaded out
     float stutGain = 0.0f, prevGain = 0.0f;
-    int64_t freeCounter = 0, lastGridIndex = INT64_MIN;
+    int64_t lastGridIndex = INT64_MIN;
 
     float gate = 1.0f;
     int gateClosedFor = 0, gateTick = 0;
@@ -495,6 +612,13 @@ private:
     double sweepPhase = 0.0, env = 0.0;
     float rndPrev = 0.0f, rndNext = 0.0f;
 
+    double freePhase = 0.0, sFb = 0.0;
+    int ruDelay = -1, ruPrevDelay = 0;          // rumination read point (samples back)
+    float ruFade = 1.0f;
+    int filtCur = filterOff, filtPrev = filterOff;
+    float filtFade = 1.0f;
+
+    uint32_t seed = 0x7e0c0a5u;
     std::mt19937 rng { 0x7e0c0a5u };
     std::uniform_real_distribution<float> dist { 0.0f, 1.0f };
 };

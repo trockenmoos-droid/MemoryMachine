@@ -2,6 +2,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "MemoryEngine.h"
+#include <functional>
 
 class MemoryMachineProcessor : public juce::AudioProcessor
 {
@@ -12,7 +13,7 @@ public:
     bool acceptsMidi() const override  { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override;
 
     // Host programs = the factory presets. User presets live in files and are
     // handled by the editor's preset bar, so host program lists stay stable.
@@ -49,19 +50,25 @@ public:
     juce::String getPresetName() const { return presetName; }
     bool isUserPreset() const { return userPreset; }
 
+    /** Fixes the random seed (tests). Every instance otherwise gets its own
+        random seed; it is deliberately not part of the saved state, so a
+        duplicated track does not recall in lockstep with the original. */
+    void setRandomSeed (juce::uint32 seed) { engine.setSeed (seed); }
+
     /** For the editor's "recalling" indicator. */
     std::atomic<bool> recalling { false };
 
 private:
     mm::Params readParams() const;
     void applyValues (const juce::ValueTree& paramsTree);
-    void resetToDefaults();
+    void setAll (const std::function<float (const juce::String& id, float def)>& valueFor);
 
     mm::Engine engine;
     int currentProgram = 0;
     juce::String presetName { "Default" };
     bool userPreset = false;
     juce::File presetFolder { defaultPresetFolder() };
+    std::atomic<double> lastBpm { 120.0 };   // for the tail of tempo-synced slices
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MemoryMachineProcessor)
 };

@@ -65,6 +65,7 @@ private:
 
     MemoryMachineProcessor& proc;
     mmui::LookAndFeel lnf;
+    juce::TooltipWindow tooltips { this, 600 };   // without it, setTooltip() shows nothing
 
     std::vector<std::unique_ptr<Knob>> knobs;
     Knob *fragment, *stutter, *memory, *jumpP, *jumpD, *blur, *bits, *down, *forget,

@@ -4,11 +4,16 @@
 // Checks: block-size independence, transparency when everything is off,
 // mix=0 is dry, drift really moves pitch, fragment really recalls the past,
 // every preset stays finite and bounded. Also writes demo WAVs.
+// Tests 13-17 cover the v0.3.1 fixes and fail on v0.3.0: click-free filter
+// and rumination changes, fragment density, per-instance dice, the reported
+// tail, NaN/Inf at the input.
 
 #include "../Source/PluginProcessor.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cmath>
+#include <functional>
+#include <limits>
 #include <cstdio>
 
 using namespace juce;
@@ -79,9 +84,22 @@ static void cleanSettings (MemoryMachineProcessor& p)
     setP (p, "filterType", 0); setP (p, "reverse", 0); setP (p, "warp", 0); setP (p, "rumination", 0);
 }
 
-static AudioBuffer<float> render (MemoryMachineProcessor& p, const AudioBuffer<float>& in, int block)
+// Fixes the random seed where the processor offers it (v0.3.1+). v0.3.0 had one
+// hard-coded seed for every instance, so there the call is simply skipped and
+// this file still compiles against the old code.
+template <typename P> static auto trySeed (P& p, uint32 seed, int) -> decltype (p.setRandomSeed (seed), void())
+{
+    p.setRandomSeed (seed);
+}
+template <typename P> static void trySeed (P&, uint32, long) {}
+
+static constexpr uint32 kTestSeed = 0x5eedu;
+
+static AudioBuffer<float> render (MemoryMachineProcessor& p, const AudioBuffer<float>& in, int block,
+                                  bool seeded = true)
 {
     AudioBuffer<float> out (in);
+    if (seeded) trySeed (p, kTestSeed, 0);
     p.prepareToPlay (kSR, block);
     MidiBuffer midi;
     for (int pos = 0; pos < out.getNumSamples(); pos += block)
@@ -378,6 +396,223 @@ int main (int argc, char** argv)
         }
         check (worstRatio < 20.0, "recall boundaries stay smooth (worst curvature "
                                   + String (worstRatio, 1) + "x the input's, was 620x)");
+    }
+
+    // ======================================================================
+    // v0.3.1 regression tests. Each of these fails on v0.3.0.
+    // ======================================================================
+
+    auto sineBuf = [] (double seconds, double hz, float amp)
+    {
+        AudioBuffer<float> b ((int) 2, (int) (kSR * seconds));
+        for (int i = 0; i < b.getNumSamples(); ++i)
+        {
+            const float v = amp * (float) std::sin (MathConstants<double>::twoPi * hz * i / kSR);
+            b.setSample (0, i, v); b.setSample (1, i, v);
+        }
+        return b;
+    };
+    // largest |second difference| of channel 0 in [from, to): an edit shows up
+    // as a spike far above a smooth signal's own curvature
+    auto curvature = [] (const AudioBuffer<float>& b, int from, int to)
+    {
+        double m = 0.0;
+        from = jmax (from, 1); to = jmin (to, b.getNumSamples() - 1);
+        for (int i = from; i < to; ++i)
+            m = jmax (m, std::abs ((double) b.getSample (0, i + 1) - 2.0 * b.getSample (0, i) + b.getSample (0, i - 1)));
+        return m;
+    };
+    // render in 256-sample blocks; events change parameters at block starts
+    struct Event { double t; std::function<void()> fn; };
+    auto renderEvents = [] (MemoryMachineProcessor& p, const AudioBuffer<float>& in, std::vector<Event> evs)
+    {
+        AudioBuffer<float> out (in);
+        trySeed (p, kTestSeed, 0);
+        p.prepareToPlay (kSR, 256);
+        MidiBuffer midi;
+        size_t next = 0;
+        for (int pos = 0; pos < out.getNumSamples(); pos += 256)
+        {
+            while (next < evs.size() && evs[next].t * kSR <= pos) evs[next++].fn();
+            const int n = jmin (256, out.getNumSamples() - pos);
+            AudioBuffer<float> view (out.getArrayOfWritePointers(), 2, pos, n);
+            p.processBlock (view, midi);
+        }
+        return out;
+    };
+
+    // 13. (fix 1) switching filter type or rumination settings does not click
+    {
+        const auto sine = sineBuf (6.0, 220.0, 0.5f);
+        const double own = curvature (sine, 1, sine.getNumSamples());
+        auto win = [&] (const AudioBuffer<float>& r, double t) { return curvature (r, (int) (t * kSR), (int) ((t + 0.25) * kSR)); };
+        auto before = [&] (const AudioBuffer<float>& r, double t) { return curvature (r, (int) ((t - 0.3) * kSR), (int) ((t - 0.02) * kSR)); };
+
+        {   // filter: LP -> Off -> LP -> HP
+            MemoryMachineProcessor p; cleanSettings (p);
+            setP (p, "filterType", 1); setP (p, "sweepDepth", 0.0f);
+            const auto r = renderEvents (p, sine, { { 1.0, [&] { setP (p, "filterType", 0); } },
+                                                    { 2.0, [&] { setP (p, "filterType", 1); } },
+                                                    { 3.0, [&] { setP (p, "filterType", 3); } } });
+            const double lpOff = win (r, 1.0), offLp = win (r, 2.0), lpHp = win (r, 3.0);
+            std::printf ("       curvature: input %.4f | LP->Off %.4f | Off->LP %.4f | LP->HP %.4f\n", own, lpOff, offLp, lpHp);
+            check (lpOff < 3.0 * own && offLp < 3.0 * own && lpHp < 3.0 * own,
+                   "filter type changes are crossfaded (worst " + String (jmax (lpOff, offLp, lpHp) / own, 1) + "x the input's curvature)");
+        }
+        {   // rumination: slice 180 -> 183 ms, then 80 % -> 0
+            MemoryMachineProcessor p; cleanSettings (p);
+            setP (p, "rumination", 0.8f); setP (p, "stutterMs", 180.0f);
+            const auto r = renderEvents (p, sine, { { 2.0, [&] { setP (p, "stutterMs", 183.0f); } },
+                                                    { 4.0, [&] { setP (p, "rumination", 0.0f); } } });
+            const double b1 = before (r, 2.0), s1 = win (r, 2.0), b2 = before (r, 4.0), s2 = win (r, 4.0);
+            std::printf ("       rumination: slice change %.4f -> %.4f | 80%%->0 %.4f -> %.4f\n", b1, s1, b2, s2);
+            check (s1 < 2.0 * b1 && s2 < 2.0 * b2, "rumination slice / amount changes are smooth ("
+                   + String (s1 / b1, 2) + "x, " + String (s2 / b2, 2) + "x the steady curvature)");
+        }
+        {   // fast changes: filter type every block, slice every block
+            MemoryMachineProcessor p; cleanSettings (p);
+            setP (p, "rumination", 0.6f); setP (p, "filterType", 1); setP (p, "sweepDepth", 0.0f);
+            std::vector<Event> evs;
+            Random rr (9);
+            for (double t = 1.0; t < 3.0; t += 256.0 / kSR)
+                evs.push_back ({ t, [&p, &rr] { setP (p, "filterType", (float) rr.nextInt (4));
+                                                setP (p, "stutterMs", 150.0f + rr.nextFloat() * 60.0f); } });
+            const auto r = renderEvents (p, sine, evs);
+            const double steady = before (r, 1.0), busy = curvature (r, (int) kSR, (int) (3.2 * kSR));
+            bool finite = true;
+            for (int i = 0; i < r.getNumSamples(); ++i) finite = finite && std::isfinite (r.getSample (0, i));
+            std::printf ("       fast changes: steady %.4f, during %.4f\n", steady, busy);
+            check (finite && busy < 4.0 * jmax (steady, own), "rapid filter-type and slice changes stay smooth ("
+                   + String (busy / jmax (steady, own), 2) + "x)");
+        }
+    }
+
+    // 14. (fix 2) fragment density does not depend on the slice length's fraction
+    {
+        // Measured per sample (1-sample blocks) through the editor's recall flag.
+        struct Head : AudioPlayHead
+        {
+            int64_t pos = 0; double bpm = 120.0;
+            Optional<PositionInfo> getPosition() const override
+            {
+                PositionInfo i; i.setBpm (bpm); i.setIsPlaying (true);
+                i.setPpqPosition ((double) pos / kSR * bpm / 60.0); i.setTimeInSamples (pos);
+                return i;
+            }
+        };
+        auto density = [&] (bool sync, float ms, double bpm, double& sliceOut)
+        {
+            Head head; head.bpm = bpm;
+            MemoryMachineProcessor p; cleanSettings (p);
+            setP (p, "fragment", 1.0f); setP (p, "stutterMs", ms);
+            setP (p, "stutSync", sync ? 1.0f : 0.0f); setP (p, "stutNote", 10); // 1/16
+            sliceOut = sync ? 0.25 * 60.0 / bpm * kSR : p.apvts.getRawParameterValue ("stutterMs")->load() * 0.001 * kSR;
+            if (sync) p.setPlayHead (&head);
+            trySeed (p, kTestSeed, 0);
+            p.prepareToPlay (kSR, 1);
+            AudioBuffer<float> one (2, 1);
+            MidiBuffer midi;
+            const int64_t total = (int64_t) (kSR * 90.0);
+            int64_t on = 0;
+            for (int64_t i = 0; i < total; ++i)
+            {
+                head.pos = i;
+                one.setSample (0, 0, 0.1f); one.setSample (1, 0, 0.1f);
+                p.processBlock (one, midi);
+                on += p.recalling.load() ? 1 : 0;
+            }
+            p.setPlayHead (nullptr);
+            return 100.0 * (double) on / (double) total;
+        };
+        struct Case { const char* name; bool sync; float ms; double bpm; };
+        const Case cases[] = { { "free, integer slice",   false, 120.0f,       120.0 },
+                               { "free, fractional slice", false, 120.008333f, 120.0 },
+                               { "sync 1/16 @ 120 BPM",    true,  120.0f,      120.0 },
+                               { "sync 1/16 @ 121 BPM",    true,  120.0f,      121.0 },
+                               { "sync 1/16 @ 133 BPM",    true,  120.0f,      133.0 } };
+        double lo = 100.0, hi = 0.0;
+        for (const auto& c : cases)
+        {
+            double slice = 0.0;
+            const double d = density (c.sync, c.ms, c.bpm, slice);
+            std::printf ("       %-24s slice %8.2f samples: %.1f %% recalling\n", c.name, slice, d);
+            lo = jmin (lo, d); hi = jmax (hi, d);
+        }
+        // expected 0.45*2.5 / (0.45*2.5 + 0.55) = 67.2 %
+        check (lo > 63.0 && hi < 71.5, "fragment density ~67 % at every slice length and tempo ("
+               + String (lo, 1) + "-" + String (hi, 1) + " %)");
+    }
+
+    // 15. (fix 3) every instance rolls its own dice, and a copied state does not copy them
+    {
+        MemoryMachineProcessor a, b;
+        const auto ra = render (a, loop, 256, false), rb = render (b, loop, 256, false);
+        MemoryBlock st; a.getStateInformation (st);
+        MemoryMachineProcessor c; c.setStateInformation (st.getData(), (int) st.getSize());
+        const auto rc = render (c, loop, 256, false);
+        const auto rA = render (a, loop, 256, false); // same instance again (fresh prepare)
+        std::printf ("       difference a/b %.3f, a/copy %.3f\n", maxDiff (ra, rb), maxDiff (rA, rc));
+        check (maxDiff (ra, rb) > 0.01f && maxDiff (rA, rc) > 0.01f,
+               "two instances (and a duplicated track) recall at different moments");
+    }
+
+    // 16. (fix 4) the reported tail covers what actually rings on
+    {
+        AudioBuffer<float> burst (2, (int) (kSR * 40.0));
+        burst.clear();
+        for (int ch = 0; ch < 2; ++ch) burst.copyFrom (ch, 0, loop, ch, 0, (int) (kSR * 4.0));
+        const int inputEnd = (int) (kSR * 4.0);
+
+        // several dice per preset: how long a tail rings depends on the recalls
+        bool ok = true;
+        for (int prog : { 0, 3, 4, 6, 11 }) // Default, Childhood, Deja-vu, Fading Away, Rumination
+        {
+            double worst = 0.0, rep = 0.0;
+            for (uint32 sd = 1; sd <= 4; ++sd)
+            {
+                MemoryMachineProcessor p; p.setCurrentProgram (prog);
+                const auto r = [&] { trySeed (p, 1000u + sd, 0); return 0; } ();
+                ignoreUnused (r);
+                AudioBuffer<float> out (burst);
+                p.prepareToPlay (kSR, 256);
+                MidiBuffer midi;
+                for (int pos = 0; pos < out.getNumSamples(); pos += 256)
+                {
+                    AudioBuffer<float> view (out.getArrayOfWritePointers(), 2, pos, jmin (256, out.getNumSamples() - pos));
+                    p.processBlock (view, midi);
+                }
+                int last = inputEnd;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = inputEnd; i < out.getNumSamples(); ++i)
+                        if (std::abs (out.getSample (ch, i)) > 0.001f) last = jmax (last, i); // -60 dBFS
+                worst = jmax (worst, (last - inputEnd) / kSR);
+                rep = p.getTailLengthSeconds();
+            }
+            std::printf ("       %-12s rings up to %.2f s to -60 dBFS (4 seeds), reports %.2f s\n",
+                         MemoryMachineProcessor().getProgramName (prog).toRawUTF8(), worst, rep);
+            ok = ok && rep >= worst && rep <= 30.0;
+        }
+        MemoryMachineProcessor clean; cleanSettings (clean);
+        const double cleanTail = clean.getTailLengthSeconds();
+        check (ok && cleanTail < 0.05, "tail length matches the settings (clean: " + String (cleanTail, 3) + " s)");
+    }
+
+    // 17. (fix 6) a NaN or Inf at the input does not kill a channel
+    {
+        auto in = sineBuf (5.0, 220.0, 0.5f);
+        in.setSample (0, (int) kSR, std::numeric_limits<float>::quiet_NaN());
+        in.setSample (1, (int) kSR + 1, std::numeric_limits<float>::infinity());
+        in.setSample (0, (int) (1.5 * kSR), -std::numeric_limits<float>::infinity());
+        MemoryMachineProcessor p; p.setCurrentProgram (10); // Backwards Dream: filter, recalls, drift
+        setP (p, "rumination", 0.5f); setP (p, "mix", 0.6f);
+        const auto r = render (p, in, 256);
+        int bad = 0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < r.getNumSamples(); ++i) bad += std::isfinite (r.getSample (ch, i)) ? 0 : 1;
+        const float l = bad ? 0.0f : r.getRMSLevel (0, (int) (4 * kSR), (int) kSR);
+        const float rr = bad ? 0.0f : r.getRMSLevel (1, (int) (4 * kSR), (int) kSR);
+        std::printf ("       non-finite output samples: %d, RMS in the last second L %.3f R %.3f\n", bad, l, rr);
+        check (bad == 0 && l > 0.05f && rr > 0.05f, "NaN/Inf input is replaced by silence, both channels keep working");
     }
 
     // 11. every preset finite, bounded; write demos

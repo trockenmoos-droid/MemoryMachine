@@ -28,6 +28,9 @@ mmui::LookAndFeel::LookAndFeel()
     setColour (AlertWindow::backgroundColourId,  panel);
     setColour (AlertWindow::textColourId,        text);
     setColour (AlertWindow::outlineColourId,     edge);
+    setColour (TooltipWindow::backgroundColourId, panel.brighter (0.1f));
+    setColour (TooltipWindow::textColourId,       text);
+    setColour (TooltipWindow::outlineColourId,    edge);
 }
 
 void mmui::LookAndFeel::drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos,
@@ -281,10 +284,13 @@ void MemoryMachineEditor::askToSave()
             safe->rebuildPresetList();
         };
 
-        if (safe->proc.getUserPresetNames().contains (name))
+        // compared without case: on Windows and macOS "pad" and "Pad" are one file
+        const auto existing = safe->proc.getUserPresetNames();
+        const int clash = existing.indexOf (name, true);
+        if (clash >= 0)
             AlertWindow::showAsync (MessageBoxOptions().withIconType (MessageBoxIconType::QuestionIcon)
                                         .withTitle ("Overwrite?")
-                                        .withMessage ("A preset called \"" + name + "\" already exists.")
+                                        .withMessage ("A preset called \"" + existing[clash] + "\" already exists.")
                                         .withButton ("Overwrite").withButton ("Cancel"),
                                     [doSave] (int r) { if (r == 1) doSave(); });
         else

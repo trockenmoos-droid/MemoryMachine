@@ -1,4 +1,4 @@
-# Memory Machine — memory-decay effect (VST3 / AU / LV2) · v0.3.0
+# Memory Machine — memory-decay effect (VST3 / AU / LV2) · v0.3.1
 
 An audio effect modelled on how memory fails. The sound blurs and loses
 resolution, the pitch drifts like old tape, moments drop out, and fragments of
@@ -88,11 +88,32 @@ Checks block-size independence, transparency with every stage off, dry
 passthrough at mix 0, real pitch drift, recall behaviour, grid-locked sync,
 that the filter really moves, that rumination outlives the input and stays
 bounded, backwards/warp recalls, the user-preset round trip, loading of
-older sessions, and the stability of every preset. It also writes a demo WAV
+older sessions, click-free filter-type and Rumination changes, Fragment
+density at fractional slice lengths and odd tempos, independent dice per
+instance, the reported tail, NaN/Inf at the input, and the stability of every
+preset. It also writes a demo WAV
 per preset.
 
 ## Changes
 
+- **0.3.1** — bug fixes, no new features; parameters, presets and sessions
+  unchanged
+  - no clicks when switching the filter type (10 ms crossfade; the filter now
+    keeps running while off) or when changing Rumination amount or slice length
+    (smoothed amount, crossfaded read point); preset changes set every control
+    once instead of passing through defaults
+  - Fragment density no longer depends on the slice length: about 67 % at
+    100 % Fragment for any slice length and tempo (was 52-67 %)
+  - every instance rolls its own dice (two tracks with the same settings used
+    to drop out and recall in lockstep); not saved with the session
+  - the effect reports its tail to the host (up to 30 s with Rumination)
+  - Rumination with Bits below 24 no longer leaves a 1-LSB loop that never
+    decays
+  - a NaN or Inf at the input is treated as silence instead of muting the
+    channel for good
+  - saving "pad" over "Pad" now asks first (Windows/macOS file names ignore
+    case) and keeps the existing spelling
+  - tooltips show up
 - **0.3.0** — moving filter, Weird section (Backwards, Warp, Rumination),
   user presets, 5 new factory presets, version number in the window
 - **0.2.0** — rebuild of the 2025 prototype: per-sample engine, new GUI, presets, CI
